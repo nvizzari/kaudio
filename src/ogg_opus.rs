@@ -78,7 +78,7 @@ pub struct Encoder {
     opus_buf: Vec<u8>,
 }
 
-fn write_opus_header<W: std::io::Write>(w: &mut W) -> std::io::Result<()> {
+fn write_opus_header<W: std::io::Write>(w: &mut W, input_sample_rate: u32) -> std::io::Result<()> {
     use byteorder::WriteBytesExt;
 
     // https://wiki.xiph.org/OggOpus#ID_Header
@@ -86,7 +86,10 @@ fn write_opus_header<W: std::io::Write>(w: &mut W) -> std::io::Result<()> {
     w.write_u8(1)?; // version
     w.write_u8(1)?; // channel count
     w.write_u16::<byteorder::LittleEndian>(3840)?; // pre-skip
-    w.write_u32::<byteorder::LittleEndian>(48000)?; //  sample-rate in Hz
+                                                   // Input sample rate in Hz: the rate the audio was fed to the encoder at. This is informational
+                                                   // only, playback and granule positions are always at 48 kHz (RFC 7845 section 5.1).
+                                                   // https://www.rfc-editor.org/rfc/rfc7845#section-5.1
+    w.write_u32::<byteorder::LittleEndian>(input_sample_rate)?;
     w.write_i16::<byteorder::LittleEndian>(0)?; // output gain Q7.8 in dB
     w.write_u8(0)?; // channel map
     Ok(())
@@ -120,15 +123,13 @@ impl Encoder {
     /// written as `NAME=value` user comments (e.g. `("TITLE", "...")`). The
     /// names should be printable ASCII without `=`.
     pub fn new_with_tags(sample_rate: usize, tags: &[(&str, &str)]) -> Result<Self> {
-        let encoder = opus2::Encoder::new(
-            sample_rate as u32,
-            opus2::Channels::Mono,
-            opus2::Application::Voip,
-        )?;
+        let sample_rate_hz = sample_rate as u32;
+        let encoder =
+            opus2::Encoder::new(sample_rate_hz, opus2::Channels::Mono, opus2::Application::Voip)?;
         let all_data = Vec::new();
         let mut pw = ogg::PacketWriter::new(all_data);
         let mut head = Vec::new();
-        write_opus_header(&mut head)?;
+        write_opus_header(&mut head, sample_rate_hz)?;
         pw.write_packet(head, 42, ogg::PacketWriteEndInfo::EndPage, 0)?;
         let mut tags_packet = Vec::new();
         write_opus_tags(&mut tags_packet, tags)?;
@@ -341,6 +342,49 @@ mod tests {
         let mut reader = ogg::PacketReader::new(std::io::Cursor::new(encoder.header_data()));
         reader.read_packet_expected()?;
         assert_eq!(reader.read_packet_expected()?.data.len(), 8 + 4 + 11 + 4);
+        Ok(())
+    }
+
+    /// Encodes `n_frames` encoder frames of silence at `sample_rate` and returns the parsed
+    /// OpusHead together with the granule position of each audio page, in order.
+    fn encode_and_parse(sample_rate: usize, n_frames: usize) -> Result<(OpusHead, Vec<u64>)> {
+        let mut encoder = Encoder::new(sample_rate)?;
+        let mut data = encoder.header_data().to_vec();
+        data.extend(encoder.encode_page(&vec![0f32; n_frames * OPUS_ENCODER_FRAME_SIZE])?);
+        let mut reader = ogg::PacketReader::new(std::io::Cursor::new(data));
+        let head = OpusHead::from_slice(&reader.read_packet_expected()?.data)?;
+        let tags = reader.read_packet_expected()?;
+        assert!(tags.data.starts_with(b"OpusTags"));
+        let mut granules = Vec::new();
+        while let Some(packet) = reader.read_packet()? {
+            granules.push(packet.absgp_page());
+        }
+        Ok((head, granules))
+    }
+
+    // The OpusHead "Input Sample Rate" field records the rate the encoder was fed with, so that
+    // decoders can resample back to it (RFC 7845 section 5.1).
+    #[test]
+    fn opus_head_records_input_sample_rate() -> Result<()> {
+        for sample_rate in [16_000, 24_000, 48_000] {
+            let (head, _) = encode_and_parse(sample_rate, 1)?;
+            assert_eq!({ head.sample_rate } as usize, sample_rate);
+        }
+        Ok(())
+    }
+
+    // Granule positions count 48 kHz samples whatever the input sample rate is (RFC 7845
+    // section 4), so that players compute durations and seek correctly.
+    #[test]
+    fn granule_positions_count_48khz_samples() -> Result<()> {
+        let n_frames = 3;
+        for sample_rate in [16_000, 24_000, 48_000] {
+            let (_, granules) = encode_and_parse(sample_rate, n_frames)?;
+            let expected: Vec<u64> = (1..=n_frames)
+                .map(|i| (i * OPUS_ENCODER_FRAME_SIZE * 48_000 / sample_rate) as u64)
+                .collect();
+            assert_eq!(granules, expected, "sample rate {sample_rate}");
+        }
         Ok(())
     }
 }
