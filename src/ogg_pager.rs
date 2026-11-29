@@ -26,7 +26,15 @@ pub struct OggHeader {
 
 const OGG_HEADER_LEN: usize = std::mem::size_of::<OggHeader>();
 
+/// `header_type` bit marking the last page of a logical bitstream (RFC 3533 section 6).
+pub const HEADER_TYPE_END_OF_STREAM: u8 = 0x04;
+
 impl OggHeader {
+    /// Whether this is the last page of its logical bitstream (RFC 3533 section 6).
+    pub fn is_end_of_stream(&self) -> bool {
+        self.header_type & HEADER_TYPE_END_OF_STREAM != 0
+    }
+
     /// Decodes the page header `data`. Ogg header fields are little-endian (RFC 3533
     /// section 6), the host's byte order here, so the bytes are copied as they are.
     #[cfg(target_endian = "little")]

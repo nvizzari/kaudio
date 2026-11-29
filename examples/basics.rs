@@ -20,6 +20,8 @@ fn main() -> anyhow::Result<()> {
         let bytes = encoder.encode_page(&pcm)?;
         file.write_all(&bytes)?;
     }
+    // Flushes the buffered samples and the encoder lookahead, and writes the end-of-stream page.
+    file.write_all(&encoder.finish()?)?;
 
     Ok(())
 }
