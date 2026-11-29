@@ -24,6 +24,9 @@ pub enum Error {
     #[error("unsupported ogg version {0}")]
     OggUnsupportedVersion(u8),
 
+    #[error("unsupported opus sample rate {0}, expected one of 8000, 12000, 16000, 24000, 48000")]
+    OpusUnsupportedSampleRate(usize),
+
     #[error("opus pcm was not found")]
     OpusMissingPcm,
 

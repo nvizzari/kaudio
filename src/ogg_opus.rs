@@ -68,6 +68,23 @@ impl OpusHead {
 // https://opus-codec.org/docs/opus_api-1.2/group__opus__encoder.html#ga4ae9905859cd241ef4bb5c59cd5e5309
 const OPUS_ENCODER_FRAME_SIZE: usize = 960;
 
+/// Sampling rates, in Hz, that Opus encoders and decoders run at (RFC 6716 section 2).
+/// https://www.rfc-editor.org/rfc/rfc6716#section-2
+const OPUS_SAMPLE_RATES: [u32; 5] = [8_000, 12_000, 16_000, 24_000, 48_000];
+
+/// Checks that `sample_rate` is one Opus supports (RFC 6716 section 2) and returns it as the
+/// `u32` that libopus takes, which is also the width of the ID header's input sample rate
+/// field (RFC 7845 section 5.1, https://www.rfc-editor.org/rfc/rfc7845#section-5.1). A plain
+/// `as u32` would silently truncate rates above `u32::MAX` into a valid-looking one, e.g.
+/// `2^32 + 48000` into `48000`. Checking before any buffer is sized from the rate also keeps a
+/// bogus rate from triggering a huge allocation.
+fn opus_sample_rate(sample_rate: usize) -> Result<u32> {
+    match u32::try_from(sample_rate) {
+        Ok(rate) if OPUS_SAMPLE_RATES.contains(&rate) => Ok(rate),
+        _ => Err(crate::Error::OpusUnsupportedSampleRate(sample_rate)),
+    }
+}
+
 pub struct Encoder {
     pw: ogg::PacketWriter<'static, Vec<u8>>,
     encoder: opus2::Encoder,
@@ -120,11 +137,11 @@ impl Encoder {
     /// written as `NAME=value` user comments (e.g. `("TITLE", "...")`). The
     /// names should be printable ASCII without `=`.
     pub fn new_with_tags(sample_rate: usize, tags: &[(&str, &str)]) -> Result<Self> {
-        let encoder = opus2::Encoder::new(
-            sample_rate as u32,
-            opus2::Channels::Mono,
-            opus2::Application::Voip,
-        )?;
+        // Opus only runs at 8, 12, 16, 24 or 48 kHz (RFC 6716 section 2); anything else, including
+        // rates that do not fit in a `u32`, is rejected instead of truncated.
+        let encoder_rate = opus_sample_rate(sample_rate)?;
+        let encoder =
+            opus2::Encoder::new(encoder_rate, opus2::Channels::Mono, opus2::Application::Voip)?;
         let all_data = Vec::new();
         let mut pw = ogg::PacketWriter::new(all_data);
         let mut head = Vec::new();
@@ -200,11 +217,14 @@ impl AsyncDecoder {
     pub fn new(sample_rate: usize, flush_every_n_samples: usize) -> Result<(Self, Sender)> {
         use tokio::io::AsyncWriteExt;
 
+        // Opus only decodes to 8, 12, 16, 24 or 48 kHz (RFC 6716 section 2). Checked before
+        // `pcm_buf` is sized from the rate, so a bogus rate cannot trigger a huge allocation.
+        let decoder_rate = opus_sample_rate(sample_rate)?;
         let pcm_buf = vec![0f32; flush_every_n_samples + sample_rate * 5];
         let (mut tx_tokio, rx_tokio) = tokio::io::duplex(100_000);
         let (tx_sync, mut rx_sync) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         let pr_ogg = ogg::reading::async_api::PacketReader::new(rx_tokio);
-        let decoder = opus2::Decoder::new(sample_rate as u32, opus2::Channels::Mono)?;
+        let decoder = opus2::Decoder::new(decoder_rate, opus2::Channels::Mono)?;
         tokio::task::spawn(async move {
             // It is important to use a tokio mpsc channel here to avoid starving the other
             // threads.
@@ -254,9 +274,12 @@ pub struct Decoder {
 
 impl Decoder {
     pub fn new(sample_rate: usize, flush_every_n_samples: usize) -> Result<Self> {
+        // Opus only decodes to 8, 12, 16, 24 or 48 kHz (RFC 6716 section 2). Checked before
+        // `pcm_buf` is sized from the rate, so a bogus rate cannot trigger a huge allocation.
+        let decoder_rate = opus_sample_rate(sample_rate)?;
         let pcm_buf = vec![0f32; flush_every_n_samples + sample_rate * 5];
         let pr_ogg = crate::ogg_pager::PacketReader::new();
-        let decoder = opus2::Decoder::new(sample_rate as u32, opus2::Channels::Mono)?;
+        let decoder = opus2::Decoder::new(decoder_rate, opus2::Channels::Mono)?;
         let s = Self { pr_ogg, decoder, pcm_buf, size_in_buf: 0, flush_every_n_samples };
         Ok(s)
     }
@@ -288,6 +311,7 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Error;
 
     // `OpusHead` is read straight from the bytes of the 19-byte ID header (RFC 7845 section
     // 5.1), so it must have exactly that size.
@@ -342,5 +366,62 @@ mod tests {
         reader.read_packet_expected()?;
         assert_eq!(reader.read_packet_expected()?.data.len(), 8 + 4 + 11 + 4);
         Ok(())
+    }
+
+    /// Builds each Ogg/Opus endpoint that takes a sample rate at `sample_rate`, labelled for
+    /// assertion messages. `AsyncDecoder::new` spawns its feeding task, so it runs in a
+    /// throwaway runtime.
+    fn construct_all(sample_rate: usize) -> [(&'static str, Result<()>); 4] {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        [
+            ("Encoder::new", Encoder::new(sample_rate).map(drop)),
+            (
+                "Encoder::new_with_tags",
+                Encoder::new_with_tags(sample_rate, &[("A", "b")]).map(drop),
+            ),
+            ("Decoder::new", Decoder::new(sample_rate, 960).map(drop)),
+            (
+                "AsyncDecoder::new",
+                rt.block_on(async { AsyncDecoder::new(sample_rate, 960).map(drop) }),
+            ),
+        ]
+    }
+
+    fn assert_rejected(sample_rate: usize) {
+        for (name, res) in construct_all(sample_rate) {
+            match res {
+                Err(Error::OpusUnsupportedSampleRate(r)) => assert_eq!(r, sample_rate, "{name}"),
+                other => panic!("{name}({sample_rate}): expected unsupported rate, got {other:?}"),
+            }
+        }
+    }
+
+    // A rate above `u32::MAX` must be rejected, not truncated to its low 32 bits: `2^32 + 48000`
+    // would otherwise silently become a valid 48 kHz encoder or decoder (RFC 7845 section 5.1
+    // stores the rate on 32 bits, and libopus takes a 32-bit rate).
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn sample_rate_above_u32_is_rejected() {
+        assert_rejected((1usize << 32) + 48_000);
+        assert_rejected(usize::MAX);
+    }
+
+    // Rates Opus does not run at (RFC 6716 section 2) are rejected up front, before any buffer
+    // is sized from them.
+    #[test]
+    fn unsupported_sample_rate_is_rejected() {
+        for rate in [0, 44_100, 96_000, u32::MAX as usize] {
+            assert_rejected(rate);
+        }
+    }
+
+    // Every rate Opus supports (RFC 6716 section 2) still builds each encoder and decoder.
+    #[test]
+    fn supported_sample_rates_are_accepted() {
+        for rate in OPUS_SAMPLE_RATES {
+            for (name, res) in construct_all(rate as usize) {
+                assert!(res.is_ok(), "{name}({rate}): {res:?}");
+            }
+        }
     }
 }
